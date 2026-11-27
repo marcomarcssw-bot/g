@@ -1,0 +1,298 @@
+"""Shared Telegram helpers, backups, and broadcast execution."""
+import asyncio
+import datetime
+import json
+import logging
+import tempfile
+from pathlib import Path
+from functools import wraps
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.constants import ParseMode
+from telegram.error import TelegramError
+from telegram.ext import Application, ContextTypes
+from telegram.helpers import escape_markdown
+
+from config import (
+    ADMIN_IDS, BACKUP_CH_ID, CHANNEL_ID, DB_PATH, BTNS,
+    load_public_channels, load_single_private_channels,
+)
+
+from database import (
+    db_backup_to, db_broadcast_progress, db_finish_broadcast,
+    db_pending_broadcasts, db_mark_user_blocked,
+    db_schedule_temp_message_deletion,
+    db_get_due_temp_message_deletions,
+    db_remove_temp_message_deletion,
+    db_increment_temp_message_deletion_attempt,
+)
+from locales import TEXT
+
+logger = logging.getLogger(__name__)
+MAX_TEMP_DELETE_ATTEMPTS = 5
+
+async def backup_database(
+    context: ContextTypes.DEFAULT_TYPE,
+) -> bool:
+    snapshot_path = None
+    try:
+        if not DB_PATH.exists():
+            logger.error("Database backup skipped: database file does not exist")
+            return False
+
+        now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+        with tempfile.NamedTemporaryFile(
+            prefix="bot-backup-",
+            suffix=".db",
+            delete=False,
+        ) as f:
+            snapshot_path = Path(f.name)
+
+        db_backup_to(snapshot_path)
+
+        with snapshot_path.open("rb") as f:
+            await context.bot.send_document(
+                chat_id=BACKUP_CH_ID,
+                document=f,
+                caption=TEXT["backup_caption"].format(timestamp=now_str),
+            )
+
+        logger.info("Database backup sent successfully.")
+        return True
+
+    except Exception:
+        logger.exception("Database backup failed")
+        return False
+
+    finally:
+        if snapshot_path:
+            snapshot_path.unlink(missing_ok=True)
+async def validate_broadcast_message(
+    bot,
+    chat_id: int,
+    message: str,
+) -> tuple[bool, str]:
+    """Validate Markdown and message length before creating a broadcast."""
+    if len(message) > 3900:
+        return False, "الرسالة أطول من الحد المسموح. اختصرها إلى 3900 حرف أو أقل."
+
+    try:
+        preview = await bot.send_message(
+            chat_id=chat_id,
+            text=TEXT["broadcast_body"].format(message=message),
+            parse_mode=ParseMode.MARKDOWN,
+        )
+    except TelegramError:
+        logger.exception("Broadcast Markdown validation failed")
+        return False, (
+            "لم يتم قبول تنسيق الرسالة. راجع تنسيق Markdown أو حاول مرة أخرى."
+        )
+
+    try:
+        await bot.delete_message(
+            chat_id=chat_id,
+            message_id=preview.message_id,
+        )
+    except TelegramError:
+        logger.warning(
+            "Could not delete the temporary broadcast validation message"
+        )
+
+    return True, ""
+async def cleanup_temp_broadcast_messages(context: ContextTypes.DEFAULT_TYPE):
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    tasks = db_get_due_temp_message_deletions(now, limit=200)
+
+    for task in tasks:
+        try:
+            await context.bot.delete_message(
+                chat_id=int(task["chat_id"]),
+                message_id=int(task["message_id"]),
+            )
+        except TelegramError:
+            attempts = db_increment_temp_message_deletion_attempt(int(task["id"]))
+
+            logger.exception(
+                "Could not delete temporary broadcast message "
+                "chat_id=%s message_id=%s (attempt %s/%s)",
+                task["chat_id"],
+                task["message_id"],
+                attempts,
+                MAX_TEMP_DELETE_ATTEMPTS,
+            )
+
+            if attempts >= MAX_TEMP_DELETE_ATTEMPTS:
+                db_remove_temp_message_deletion(int(task["id"]))
+                logger.error(
+                    "Stopped retrying temporary message deletion after %s failures "
+                    "for chat_id=%s message_id=%s",
+                    attempts,
+                    task["chat_id"],
+                    task["message_id"],
+                )
+        else:
+            db_remove_temp_message_deletion(int(task["id"]))
+async def run_broadcast(
+    bot,
+    broadcast_id: int,
+    message: str,
+    targets: list[int],
+    start_index: int,
+    sent: int,
+    failed: int,
+    status_msg=None,
+    delete_after_minutes: int = 0,
+    source_chat_id: int | None = None,
+    source_message_id: int | None = None,
+    blocked_count: int = 0,
+) -> None:
+    """Send a broadcast sequentially and persist progress after each recipient."""
+    safe_message = message
+    blocked = blocked_count
+    for index in range(start_index, len(targets)):
+        user_id = int(targets[index])
+        try:
+            if source_chat_id is not None and source_message_id is not None:
+                copied_message = await bot.copy_message(
+                    chat_id=user_id,
+                    from_chat_id=source_chat_id,
+                    message_id=source_message_id,
+                )
+                sent_message_id = copied_message.message_id
+            else:
+                sent_message = await bot.send_message(
+                    chat_id=user_id,
+                    text=TEXT["broadcast_body"].format(message=safe_message),
+                    parse_mode=ParseMode.MARKDOWN,
+                )
+                sent_message_id = sent_message.message_id
+
+            if delete_after_minutes > 0:
+                delete_at = (
+                    datetime.datetime.now(datetime.timezone.utc)
+                    + datetime.timedelta(minutes=delete_after_minutes)
+                ).isoformat()
+
+                try:
+                    db_schedule_temp_message_deletion(
+                        chat_id=user_id,
+                        message_id=sent_message_id,
+                        delete_at=delete_at,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Message sent to user_id=%s, but its temporary "
+                        "deletion task could not be saved",
+                        user_id,
+                    )
+
+            sent += 1
+        except TelegramError as exc:
+            failed += 1
+            error_text = str(exc).lower()
+            if "blocked" in error_text or "forbidden" in error_text:
+                blocked += 1
+                db_mark_user_blocked(user_id)
+            logger.warning("Broadcast %s failed for user_id=%s: %s", broadcast_id, user_id, exc)
+        db_broadcast_progress(broadcast_id, index + 1, sent, failed, blocked)
+        await asyncio.sleep(0.05)
+
+    db_finish_broadcast(broadcast_id)
+    if status_msg is not None:
+        try:
+            await status_msg.edit_text(
+                "📊 انتهى تقرير الإذاعة\n"
+                f"👥 إجمالي المستلمين المستهدفين: {len(targets)}\n"
+                f"✅ تم الإرسال بنجاح: {sent}\n"
+                f"❌ فشل الإرسال: {failed}\n"
+                f"🚫 من حظروا البوت (ضمن حالات الفشل): {blocked}"
+            )
+        except TelegramError:
+            logger.exception("Unable to update broadcast status message for broadcast_id=%s", broadcast_id)
+
+async def resume_broadcasts(application: Application) -> None:
+    """Resume unfinished broadcasts after a process restart."""
+    for row in db_pending_broadcasts():
+        try:
+            targets = json.loads(row["targets_json"] or "[]")
+            if not isinstance(targets, list):
+                raise ValueError("Invalid broadcast target list")
+            await run_broadcast(
+                application.bot,
+                int(row["id"]),
+                str(row["message"] or ""),
+                targets,
+                int(row["last_index"] or 0),
+                int(row["sent_count"] or 0),
+                int(row["fail_count"] or 0),
+                source_chat_id=row["source_chat_id"],
+                source_message_id=row["source_message_id"],
+                delete_after_minutes=int(row["delete_after_minutes"] or 0),
+                blocked_count=int(row["blocked_count"] or 0),
+            )
+        except Exception:
+            logger.exception("Unable to resume broadcast_id=%s", row["id"])
+
+async def is_subscribed(bot, user_id: int) -> bool:
+    if user_id in ADMIN_IDS: return True
+    if not CHANNEL_ID: return True
+    try:
+        member = await bot.get_chat_member(chat_id=CHANNEL_ID, user_id=user_id)
+        return member.status in ("member", "creator", "administrator")
+    except TelegramError:
+        logger.exception("Unable to check channel membership for user_id=%s", user_id)
+        return False
+
+def admin_only(func):
+    @wraps(func)
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not update.effective_user:
+            logger.warning("Rejected admin command without an effective user")
+            return
+        uid = update.effective_user.id
+        if uid not in ADMIN_IDS: return
+        return await func(update, context)
+    return wrapper
+
+async def safe_send(bot, chat_id, **kwargs):
+    try:
+        return await bot.send_message(chat_id=chat_id, **kwargs)
+    except TelegramError:
+        logger.exception("Telegram send failed for chat_id=%s", chat_id)
+        return None
+
+def build_channels_keyboard(include_back: bool = False) -> InlineKeyboardMarkup:
+    """يبني لوحة مفاتيح القنوات العامة مع زر الاشتراك بالقنوات الخاصة"""
+    channels = load_public_channels()
+    kbd = []
+
+    if channels:
+        row = []
+        for ch in channels:
+            row.append(InlineKeyboardButton(ch["name"], url=ch["url"]))
+            if len(row) == 3:
+                kbd.append(row)
+                row = []
+        if row:
+            kbd.append(row)
+
+    # زر عريض للاشتراك بالقنوات الخاصة
+    # زر عريض للفاصل
+    kbd.append([InlineKeyboardButton("👇👇👇👇👇👇👇👇👇", callback_data="noop")])
+
+    # زر الاشتراك بالقنوات الخاصة المدفوعة
+    kbd.append([
+        InlineKeyboardButton(
+            "🔴الإشـتـراك الـكـامـل بـالـقـنـوات الـخـاصـة🔴",
+            callback_data="private_sub"
+        )
+    ])
+
+    kbd.append([
+        InlineKeyboardButton("💬  تـواصـل مـعـنـا  💬", callback_data="support")
+    ])
+
+    if include_back:
+        kbd.append([InlineKeyboardButton(BTNS.get("btn_back", "🔙 رجوع"), callback_data="main_menu")])
+
+    return InlineKeyboardMarkup(kbd)

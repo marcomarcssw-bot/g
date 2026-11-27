@@ -1,0 +1,2013 @@
+"""Admin command and callback handlers."""
+import logging
+import logging
+import secrets
+import hashlib
+import json
+from telegram import MessageEntity, Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.constants import ParseMode
+from telegram.ext import ContextTypes
+from html import escape
+from telegram.helpers import escape_markdown
+
+from config import ADMIN_IDS, OWNER_ID
+from handlers.common import admin_only, backup_database, safe_send
+from locales import TEXT
+from database import (
+    db_get_stats,
+    db_get_payments,
+    db_count_payments,
+    db_get_pending_payments,
+    db_count_pending_payments,
+    db_get_bot_bans,
+    db_count_bot_bans,
+    db_decide_payment,
+    db_get_linked_channels,
+    db_toggle_linked_channel,
+    db_upsert_linked_channel,
+    db_get_user_for_ban,
+    db_add_global_ban,
+    db_save_channel_ban_result,
+    db_remove_global_ban,
+    db_save_channel_ban_report,
+    db_get_channel_ban_report,
+    db_get_payment_gateway_settings,
+    db_get_active_temporary_payment_links,
+    db_refresh_expired_temporary_payment_links,
+    db_count_payment_link_history,
+    db_get_payment_link_history,
+    db_get_payment_link_history_by_sequence,
+    db_get_payment_link_events,
+    db_get_temporary_payment_link_by_hash,
+    db_set_payment_gateway_prices,
+    db_get_variable_payment_details,
+    db_set_variable_payment_details,
+    db_set_variable_payment_url,
+)
+from handlers.payment import (
+    GATEWAY_NAMES,
+    _format_damascus_time,
+    create_temporary_gateway_link,
+    gateway_share_text,
+    gateway_copy_text,
+    telegram_share_url,
+    payment_price_summary,
+)
+from handlers.support import handle_support_admin_callback
+from handlers.offers import offer_admin_button, offer_admin_callback, remember_offer_admin_prompt
+logger = logging.getLogger(__name__)
+
+
+def payment_gateways_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("شام كاش", callback_data="adm_pg:sham")],
+        [InlineKeyboardButton("سيريتل كاش", callback_data="adm_pg:syriatel")],
+        [InlineKeyboardButton("فيزا أو ماستر كارد", callback_data="adm_pg:visa")],
+        [InlineKeyboardButton("🔙 رجوع إلى لوحة الأدمن", callback_data="adm_main")],
+    ])
+
+
+def payment_gateway_settings_keyboard(gateway: str, settings: dict):
+    rows = []
+    if gateway in ("sham", "syriatel"):
+        code_status = "مضبوط" if settings.get("payment_code") else "غير مضبوط"
+        rows.append([InlineKeyboardButton(
+            f"كود الدفع: {code_status} — تحديث الكود",
+            callback_data=f"adm_pg:{gateway}:code",
+        )])
+    else:
+        info_status = "جاهزة لرابط واحد" if settings.get("visa_ready") else "يلزم تحديثها قبل كل رابط"
+        rows.append([InlineKeyboardButton(
+            f"معلومات صفحة الدفع: {info_status}",
+            callback_data="adm_pg:visa:visa_info",
+        )])
+    rows.extend([
+        [InlineKeyboardButton(
+            f"المدة الافتراضية: {int(settings.get('duration_minutes') or 10)} دقيقة — تغيير",
+            callback_data=f"adm_pg:{gateway}:duration",
+        )],
+        [InlineKeyboardButton("إنشاء رابط مؤقت", callback_data=f"adm_pg:{gateway}:generate")],
+        [InlineKeyboardButton("💰 الأسعار", callback_data=f"adm_pg:{gateway}:prices")],
+        [InlineKeyboardButton("🔗 الروابط الفعالة حاليًا", callback_data=f"adm_pg:{gateway}:active:0")],
+        [InlineKeyboardButton("🔄 تحديث تتبع الروابط", callback_data=f"adm_pg:{gateway}:refresh:0")],
+        [InlineKeyboardButton("🗂 سجل الروابط", callback_data=f"adm_pgh:{gateway}:all:0")],
+        [InlineKeyboardButton("🔙 رجوع إلى بوابات الدفع", callback_data="adm_payment_gateways")],
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+def payment_gateway_settings_text(gateway: str, settings: dict) -> str:
+    text = f"إعداد بوابة {GATEWAY_NAMES[gateway]}\n\n"
+    if gateway in ("sham", "syriatel"):
+        text += "كود التحويل: " + ("تم ضبطه." if settings.get("payment_code") else "لم يُضبط بعد.")
+    else:
+        text += (
+            "معلومات صفحة الدفع جاهزة لإنشاء رابط واحد."
+            if settings.get("visa_ready")
+            else "يجب إدخال كلمة العرض ورابط HTTPS قبل كل رابط جديد."
+        )
+    text += f"\nمدة الصلاحية الافتراضية: {int(settings.get('duration_minutes') or 10)} دقيقة."
+    price_line = payment_price_summary(
+        gateway,
+        settings.get("price_syp"),
+        settings.get("price_usd"),
+    )
+    text += "\n" + (price_line + "." if price_line else "السعر: لم يُضبط بعد.")
+    return text
+
+
+PAYMENT_HISTORY_STATUSES = {
+    "all": "الكل",
+    "active": "لم يُفتح",
+    "claimed": "فُتح",
+    "submitted": "أُرسل الرقم",
+    "expired": "منتهي",
+    "approved": "مقبول",
+    "rejected": "مرفوض",
+}
+
+
+def payment_link_history_keyboard(
+    gateway: str,
+    status: str,
+    page: int,
+    total_pages: int,
+    records: list[dict],
+    search: str = "",
+) -> InlineKeyboardMarkup:
+    rows = []
+    labels = list(PAYMENT_HISTORY_STATUSES.items())
+    for start in range(0, len(labels), 3):
+        row = []
+        for key, label in labels[start:start + 3]:
+            title = f"【{label}】" if key == status else label
+            row.append(InlineKeyboardButton(
+                title,
+                callback_data=f"adm_pgh:{gateway}:{key}:0",
+            ))
+        rows.append(row)
+
+    rows.append([
+        InlineKeyboardButton("🔎 بحث برقم الرابط أو المستخدم", callback_data=f"adm_pghs:{gateway}:{status}:{page}"),
+        InlineKeyboardButton("✖ مسح البحث", callback_data=f"adm_pghc:{gateway}:{status}"),
+    ])
+    navigation = []
+    if page > 0:
+        navigation.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"adm_pgh:{gateway}:{status}:{page - 1}"))
+    if page + 1 < total_pages:
+        navigation.append(InlineKeyboardButton("التالي ➡️", callback_data=f"adm_pgh:{gateway}:{status}:{page + 1}"))
+    if navigation:
+        rows.append(navigation)
+
+    for record in records:
+        rows.append([InlineKeyboardButton(
+            f"تفاصيل الرابط #{int(record['link_seq'])}",
+            callback_data=f"adm_pgd:{gateway}:{int(record['link_seq'])}:{status}:{page}",
+        )])
+    rows.append([InlineKeyboardButton("🔙 رجوع لإعدادات البوابة", callback_data=f"adm_pg:{gateway}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _history_status_label(status: str) -> str:
+    return PAYMENT_HISTORY_STATUSES.get(status, status)
+
+
+def _history_price_line(gateway: str, record: dict) -> str:
+    value = payment_price_summary(
+        gateway,
+        record.get("price_syp"),
+        record.get("price_usd"),
+    )
+    return value or "السعر: غير مسجل"
+
+
+def _history_card(record: dict, gateway: str) -> str:
+    user_id = record.get("claimed_user_id")
+    payment_id = record.get("payment_id")
+    created = escape(_format_damascus_time(record["created_at"]))
+    expires = escape(_format_damascus_time(record["expires_at"]))
+    updated = escape(_format_damascus_time(record["last_updated_at"]))
+    return (
+        f"<b>رابط #{int(record['link_seq'])}</b> — {escape(_history_status_label(record['status']))}\n"
+        f"المستخدم: <code>{user_id if user_id else 'لم يفتح الرابط'}</code> | "
+        f"طلب الدفع: <code>{payment_id if payment_id else '—'}</code>\n"
+        f"أُنشئ: {created}\n"
+        f"الصلاحية: {int(record['duration_minutes'])} دقيقة — ينتهي: {expires}\n"
+        f"{escape(_history_price_line(gateway, record))}\n"
+        f"آخر تحديث: {updated}"
+    )
+
+
+async def render_payment_link_history_message(
+    bot,
+    chat_id: int,
+    message_id: int,
+    gateway: str,
+    status: str = "all",
+    page: int = 0,
+    search: str = "",
+) -> None:
+    if gateway not in GATEWAY_NAMES or status not in PAYMENT_HISTORY_STATUSES:
+        await bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=message_id,
+            text="مرشح سجل الروابط غير صالح.",
+        )
+        return
+    page_size = 3
+    total = db_count_payment_link_history(gateway, status, search)
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    page = max(0, min(int(page), total_pages - 1))
+    records = db_get_payment_link_history(
+        gateway, status, search, limit=page_size, offset=page * page_size
+    )
+    search_summary = f"\nالبحث: <code>{escape(search)}</code>" if search else ""
+    header = (
+        f"<b>سجل روابط {escape(GATEWAY_NAMES[gateway])}</b>\n"
+        f"الحالة: {escape(_history_status_label(status))} | "
+        f"النتائج: {total} | الصفحة {page + 1}/{total_pages}{search_summary}"
+    )
+    if records:
+        body = "\n\n────────────\n\n".join(
+            _history_card(record, gateway) for record in records
+        )
+        text = header + "\n\n" + body
+    else:
+        text = header + "\n\nلا توجد روابط مطابقة لهذا الاختيار."
+    await bot.edit_message_text(
+        chat_id=chat_id,
+        message_id=message_id,
+        text=text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=payment_link_history_keyboard(
+            gateway, status, page, total_pages, records, search
+        ),
+        disable_web_page_preview=True,
+    )
+
+
+async def create_gateway_link_card(context: ContextTypes.DEFAULT_TYPE, gateway: str):
+    """Create a temporary link and return the regular admin card content and buttons."""
+    url, expires_at, error = await create_temporary_gateway_link(context.bot, gateway)
+    settings = db_get_payment_gateway_settings(gateway)
+    if error:
+        return (
+            f"تعذر إنشاء الرابط: {error}",
+            payment_gateway_settings_keyboard(gateway, settings),
+            True,
+        )
+
+    expiry = _format_damascus_time(expires_at)
+    token = url.split("start=pay_", 1)[1]
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    record = db_get_temporary_payment_link_by_hash(token_hash) or {}
+    sequence = int(record.get("link_seq") or 0)
+    duration = int(record.get("duration_minutes") or settings.get("duration_minutes") or 10)
+    try:
+        payload = json.loads(record.get("payload_json") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        payload = {}
+    price_line = payment_price_summary(
+        gateway,
+        payload.get("price_syp"),
+        payload.get("price_usd"),
+    )
+
+    cache = context.user_data.setdefault("generated_payment_links", {})
+    cache[f"{gateway}:{sequence}"] = url
+    while len(cache) > 100:
+        cache.pop(next(iter(cache)))
+
+    details = (
+        f"مدة الرابط: <b>{duration} دقيقة</b>.\n"
+        f"ينتهي في: <b>{escape(expiry)}</b>."
+    )
+    if price_line:
+        details += "\n" + escape(price_line) + "."
+    else:
+        details += "\nالسعر: لم يُضبط بعد."
+    text = (
+        f"✅ رابط {GATEWAY_NAMES[gateway]} رقم <b>#{sequence}</b> جاهز.\n"
+        f"{details}\n"
+        "أرسله لمستخدم واحد؛ أول مستخدم يفتحه سيُخصص له الرابط.\n\n"
+        f"{gateway_share_text(gateway, url)}"
+    )
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📋 نسخ الرابط", callback_data=f"adm_pg_copy:{gateway}:{sequence}")],
+        [InlineKeyboardButton("📨 إرسال الرابط لمستخدم", url=telegram_share_url(gateway, url))],
+        [InlineKeyboardButton("🤖 إرسال الرابط عبر البوت", callback_data=f"adm_pg_send:{gateway}:{sequence}")],
+        [InlineKeyboardButton("🔙 رجوع إلى إعدادات البوابة", callback_data=f"adm_pg:{gateway}")],
+    ])
+    return text, keyboard, False
+
+
+async def cmd_admin_bot_ban(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Open the existing admin bot-ban/unban user lookup flow."""
+    user = update.effective_user
+    message = update.effective_message
+    if not user or user.id not in ADMIN_IDS:
+        if message:
+            await message.reply_text("هذا الأمر مخصص للأدمن فقط.")
+        return
+    context.user_data["admin_action"] = "ban"
+    if message:
+        await message.reply_text(
+            "🚫 أرسل ID أو @username للمستخدم، أو أعد توجيه رسالة تظهر هوية مرسلها.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("🔙 إلغاء ورجوع", callback_data="adm_main")
+            ]]),
+        )
+
+
+async def cmd_admin_channel_ban(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Open the existing linked-channel ban/unban user lookup flow."""
+    user = update.effective_user
+    message = update.effective_message
+    if not user or user.id not in ADMIN_IDS:
+        if message:
+            await message.reply_text("هذا الأمر مخصص للأدمن فقط.")
+        return
+    context.user_data["admin_action"] = "channel_ban"
+    if message:
+        await message.reply_text(
+            "🚫 أرسل ID أو @username للمستخدم، أو أعد توجيه رسالة تظهر هوية مرسلها.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("🔙 إلغاء ورجوع", callback_data="adm_main")
+            ]]),
+        )
+
+
+async def cmd_sham_cash_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin-only shortcut that immediately creates a Sham Cash link."""
+    user = update.effective_user
+    if not user or user.id not in ADMIN_IDS:
+        await update.effective_message.reply_text("هذا الأمر مخصص للأدمن فقط.")
+        return
+
+    context.user_data.pop("admin_action", None)
+    text, keyboard, is_error = await create_gateway_link_card(context, "sham")
+    await update.effective_message.reply_text(
+        text,
+        reply_markup=keyboard,
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+    )
+    if not is_error:
+        generated = context.user_data.get("generated_payment_links", {})
+        url = next(
+            (value for key, value in reversed(list(generated.items())) if key.startswith("sham:")),
+            None,
+        )
+        if url:
+            # Telegram bots cannot write to the admin's clipboard; send the same
+            # ready-to-copy formatted message produced by the card's Copy button.
+            await update.effective_message.reply_text(
+                gateway_copy_text("sham", url),
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+
+
+def variable_details_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("إضافة نص شرحي أو تعديله", callback_data="adm_vd:text")],
+        [InlineKeyboardButton("الرابط", callback_data="adm_vd:url")],
+        [InlineKeyboardButton("🔙 رجوع", callback_data="adm_main")],
+    ])
+
+
+def variable_details_text_keyboard(has_text: bool) -> InlineKeyboardMarkup:
+    rows = []
+    if has_text:
+        rows.append([
+            InlineKeyboardButton("✏️ تعديل النص الحالي", callback_data="adm_vd:edit_text")
+        ])
+        rows.append([
+            InlineKeyboardButton("📝 كتابة نص جديد", callback_data="adm_vd:new_text")
+        ])
+        rows.append([
+            InlineKeyboardButton("🗑 حذف النص القديم", callback_data="adm_vd:delete_text")
+        ])
+    else:
+        rows.append([
+            InlineKeyboardButton("📝 كتابة نص جديد", callback_data="adm_vd:new_text")
+        ])
+    rows.append([InlineKeyboardButton("🔙 رجوع", callback_data="adm_vd:menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+def active_links_keyboard(
+    gateway: str,
+    page: int,
+    total_pages: int,
+    links: list[dict] | None = None,
+) -> InlineKeyboardMarkup:
+    rows = []
+    navigation = []
+    if page > 0:
+        navigation.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"adm_pg:{gateway}:active:{page-1}"))
+    if page + 1 < total_pages:
+        navigation.append(InlineKeyboardButton("التالي ➡️", callback_data=f"adm_pg:{gateway}:active:{page+1}"))
+    if navigation:
+        rows.append(navigation)
+
+    for item in links or []:
+        state = {
+            "active": "لم يُفتح",
+            "claimed": "فُتح",
+            "submitted": "أُرسل الرقم",
+        }.get(item["status"], str(item["status"]))
+        rows.append([InlineKeyboardButton(
+            f"#{int(item['link_seq'])} — {state}",
+            callback_data=f"adm_pg_link:{gateway}:{int(item['link_seq'])}:{page}",
+        )])
+    rows.append([InlineKeyboardButton("🔄 تحديث القائمة", callback_data=f"adm_pg:{gateway}:active:{page}")])
+    rows.append([InlineKeyboardButton("🔙 رجوع", callback_data=f"adm_pg:{gateway}")])
+    return InlineKeyboardMarkup(rows)
+
+
+
+def linked_channels_keyboard(channels):
+    rows = []
+
+    for index, channel in enumerate(channels, start=1):
+        title = channel["title"] or str(channel["chat_id"])
+        safe_title = title[:30]
+
+        if channel["can_restrict"]:
+            mark = "✅ مفعّلة" if channel["enabled"] else "▫️ متوقفة"
+            label = (
+                f"\u200e{index:02d} | {mark} | "
+                f"\u2066{safe_title}\u2069"
+            )
+            rows.append([
+                InlineKeyboardButton(
+                    label,
+                    callback_data=f"adm_ch_toggle:{channel['chat_id']}",
+                )
+            ])
+        else:
+            label = (
+                f"\u200e{index:02d} | ⚠️ بلا صلاحية حظر | "
+                f"\u2066{safe_title}\u2069"
+            )
+            rows.append([
+                InlineKeyboardButton(
+                    label,
+                    callback_data="adm_channels",
+                )
+            ])
+
+    rows.append([
+        InlineKeyboardButton("➕ ربط قناة قديمة", callback_data="adm_ch_add")
+    ])
+    rows.append([
+        InlineKeyboardButton("🔙 رجوع", callback_data="adm_main")
+    ])
+
+    return InlineKeyboardMarkup(rows)
+def bot_bans_page_keyboard(page: int, total_pages: int):
+    rows = []
+
+    # أزرار السابق والتالي
+    navigation = []
+
+    if page > 0:
+        navigation.append(
+            InlineKeyboardButton(
+                "⬅️ السابق",
+                callback_data=f"adm_bot_bans_page:{page - 1}",
+            )
+        )
+
+    if page + 1 < total_pages:
+        navigation.append(
+            InlineKeyboardButton(
+                "التالي ➡️",
+                callback_data=f"adm_bot_bans_page:{page + 1}",
+            )
+        )
+
+    if navigation:
+        rows.append(navigation)
+
+    # اعرض كل الأرقام إذا كانت الصفحات 10 أو أقل.
+    # إذا زادت عن 10، اعرض نافذة من 10 أرقام حول الصفحة الحالية.
+    window_size = 10
+    start_page = max(
+        0,
+        min(page - 4, total_pages - window_size),
+    )
+    end_page = min(total_pages, start_page + window_size)
+
+    page_buttons = []
+
+    for page_index in range(start_page, end_page):
+        label = str(page_index + 1)
+
+        if page_index == page:
+            label = f"【{label}】"
+
+        page_buttons.append(
+            InlineKeyboardButton(
+                label,
+                callback_data=f"adm_bot_bans_page:{page_index}",
+            )
+        )
+
+    # خمسة أرقام في كل صف؛ أي أن 10 صفحات تظهر في صفين.
+    for index in range(0, len(page_buttons), 5):
+        rows.append(page_buttons[index:index + 5])
+
+    rows.append([
+        InlineKeyboardButton("🔙 رجوع", callback_data="adm_main")
+    ])
+
+    return InlineKeyboardMarkup(rows)
+def channel_ban_report_keyboard(
+    report_id: str,
+    page: int,
+    total_pages: int,
+) -> InlineKeyboardMarkup:
+    rows = []
+    navigation = []
+
+    if page > 0:
+        navigation.append(
+            InlineKeyboardButton(
+                "⬅️ السابق",
+                callback_data=f"adm_cbr:{report_id}:{page - 1}",
+            )
+        )
+
+    if page + 1 < total_pages:
+        navigation.append(
+            InlineKeyboardButton(
+                "التالي ➡️",
+                callback_data=f"adm_cbr:{report_id}:{page + 1}",
+            )
+        )
+
+    if navigation:
+        rows.append(navigation)
+
+    window_size = 10
+    start_page = max(0, min(page - 4, total_pages - window_size))
+    end_page = min(total_pages, start_page + window_size)
+
+    page_buttons = []
+    for page_index in range(start_page, end_page):
+        label = str(page_index + 1)
+        if page_index == page:
+            label = f"【{label}】"
+
+        page_buttons.append(
+            InlineKeyboardButton(
+                label,
+                callback_data=f"adm_cbr:{report_id}:{page_index}",
+            )
+        )
+
+    for index in range(0, len(page_buttons), 5):
+        rows.append(page_buttons[index:index + 5])
+
+    rows.append([
+        InlineKeyboardButton("🔄 تبديل حالة الحظر", callback_data=f"adm_cbt:{report_id}"),
+    ])
+    rows.append([
+        InlineKeyboardButton("🔎 بحث جديد عن مستخدم", callback_data=f"adm_cbs:{report_id}"),
+    ])
+    rows.append([
+        InlineKeyboardButton(
+            "🔙 الرجوع للوحة التحكم",
+            callback_data="adm_cbr_back",
+        )
+    ])
+
+    return InlineKeyboardMarkup(rows)
+
+
+def _admin_home_view(user_id: int):
+    stats = db_get_stats()
+    text = (
+        f"🛡 *لوحة الإدارة*\n\n"
+        f"👥 المستخدمون: `{stats['total']}`  |  👑 النشطون: `{stats['active']}`\n"
+        f"⏳ المعلقة: `{stats['pending']}`  |  ✅ المقبولة: `{stats['approved_total']}`  |  ❌ المرفوضة: `{stats['rejected_total']}`\n"
+        f"🚫 المحظورون: `{stats['bot_banned']}`\n\n"
+        "اختر القسم المطلوب:"
+    )
+    rows = [
+        [InlineKeyboardButton("📊 نظرة عامة", callback_data="adm_section:overview")],
+        [InlineKeyboardButton("👥 المستخدمون والدعم", callback_data="adm_section:users")],
+        [InlineKeyboardButton("💳 المدفوعات", callback_data="adm_section:payments")],
+        [offer_admin_button()],
+        [InlineKeyboardButton("📣 الإذاعة", callback_data="adm_section:broadcast")],
+        [InlineKeyboardButton("⚙️ إعدادات البوت", callback_data="adm_section:settings")],
+        [InlineKeyboardButton("🧰 أدوات الإدارة", callback_data="adm_section:tools")],
+        [InlineKeyboardButton("🏠 البداية", callback_data="main_menu")],
+    ]
+    return text, InlineKeyboardMarkup(rows)
+
+
+def _admin_section_view(section: str, user_id: int):
+    sections = {
+        "overview": (
+            "📊 نظرة عامة",
+            "اختر مؤشراً أو قائمة إدارية:",
+            [
+                ("📋 طلبات الدفع المعلقة", "adm_pending"),
+                ("📋 المحظورون من البوت", "adm_bot_bans"),
+                ("📊 الإحصائيات التفصيلية", "adm_stats"),
+            ],
+        ),
+        "users": (
+            "👥 المستخدمون والدعم",
+            "الدعم ومتابعة المستخدمين:",
+            [
+                ("📬 محادثات الدعم", "adm_conversations:0"),
+                ("📥 الرسائل المراقبة", "adm_monitored:0"),
+                ("🔗 رابط الدعم الثابت", "adm_support_link"),
+                ("🚫 حظر/رفع حظر من البوت", "adm_ban_menu"),
+                ("🚫 حظر/رفع حظر من القنوات", "adm_ban_channels"),
+            ],
+        ),
+        "payments": (
+            "💳 المدفوعات",
+            "طلبات الدفع وإعداد وسائل الدفع:",
+            [
+                ("📋 طلبات الدفع المعلقة", "adm_pending"),
+                ("💳 إدارة بوابات الدفع المؤقتة", "adm_payment_gateways"),
+            ],
+        ),
+        "broadcast": (
+            "📣 الإذاعة",
+            "إنشاء رسالة جماعية ومراجعة الإرسال:",
+            [("📣 رسالة جماعية", "adm_broadcast")],
+        ),
+        "settings": (
+            "⚙️ إعدادات البوت",
+            "إعداد القنوات والتفاصيل والصلاحيات:",
+            [("📄 صفحة التفاصيل المتغيرة", "adm_vd:menu"), ("📡 القنوات المرتبطة", "adm_channels")],
+        ),
+        "tools": (
+            "🧰 أدوات الإدارة",
+            "الأدوات التشغيلية والإجراءات الأقل استخداماً:",
+            [("💾 نسخة احتياطية فورية", "adm_backup")],
+        ),
+    }
+    if section not in sections:
+        return _admin_home_view(user_id)
+    title, description, actions = sections[section]
+    rows = [[InlineKeyboardButton(label, callback_data=callback)] for label, callback in actions]
+    if section == "settings" and user_id == OWNER_ID:
+        rows.append([InlineKeyboardButton("إدارة القنوات والصلاحيات", callback_data="pub:menu")])
+    rows.append([InlineKeyboardButton("🔙 رجوع", callback_data="adm_back")])
+    return f"{title}\n\n{description}", InlineKeyboardMarkup(rows)
+
+
+async def send_admin_panel_as_new_message(message, user_id: int) -> None:
+    text, keyboard = _admin_home_view(user_id)
+    await message.reply_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+
+
+def payments_view(page: int = 0, status: str = "pending", search: str = ""):
+    page_size = 5
+    status_labels = {
+        "pending": "المعلقة",
+        "approved": "المقبولة",
+        "rejected": "المرفوضة",
+        "all": "كل الطلبات",
+    }
+    if status not in status_labels:
+        status = "pending"
+    search = search.strip()[:100]
+    total = db_count_payments(status=status, query=search)
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    page = max(0, min(page, total_pages - 1))
+    payments = db_get_payments(
+        status=status,
+        query=search,
+        limit=page_size,
+        offset=page * page_size,
+    )
+    rows = []
+
+    if not payments:
+        text = f"لا توجد طلبات {status_labels[status]} مطابقة."
+    else:
+        cards = []
+        for payment in payments:
+            payment_id = int(payment["id"])
+            user_id = int(payment["user_id"])
+            name = " ".join(
+                part for part in (payment["first_name"], payment["last_name"]) if part
+            ) or "اسم غير مسجل"
+            username = f"@{payment['username']}" if payment["username"] else "بدون يوزرنيم"
+            status_label = {
+                "pending": "⏳ معلّق",
+                "approved": "✅ مقبول",
+                "rejected": "❌ مرفوض",
+            }.get(str(payment["status"]), str(payment["status"]))
+            card = (
+                f"📄 <b>طلب دفع #{payment_id}</b> — {status_label}\n"
+                f"الاسم: {escape(name)}\n"
+                f"المستخدم: {escape(username)}\n"
+                f"ID: <code>{user_id}</code>\n"
+                f"نوع الاشتراك: {escape(str(payment['sub_type'] or 'غير محدد'))}\n"
+                f"طريقة الدفع: {escape(str(payment['pay_method'] or 'غير محددة'))}\n"
+                f"كود الدفع: <code>{escape(str(payment['pay_code'] or 'غير موجود'))}</code>\n"
+                f"رقم الهاتف: {escape(str(payment['phone'] or 'غير مسجل'))}"
+            )
+            if payment["status"] == "rejected" and payment["reject_reason"]:
+                card += f"\nسبب الرفض: {escape(str(payment['reject_reason']))}"
+            cards.append(card)
+            if payment["status"] == "pending":
+                rows.append([
+                    InlineKeyboardButton(
+                        f"✅ موافقة #{payment_id}",
+                        callback_data=f"adm_pay_ok:{payment_id}:{user_id}:{page}",
+                    ),
+                    InlineKeyboardButton(
+                        f"❌ رفض #{payment_id}",
+                        callback_data=f"adm_pay_no:{payment_id}:{user_id}:{page}",
+                    ),
+                ])
+
+        search_line = f"🔎 البحث: {escape(search)}\n" if search else ""
+        text = (
+            f"📋 <b>طلبات {status_labels[status]}: {total}</b>\n"
+            f"{search_line}الصفحة {page + 1} من {total_pages}\n\n"
+            + "\n\n──────────────\n\n".join(cards)
+        )
+
+    navigation = []
+    if page > 0:
+        navigation.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"adm_pay_page:{page - 1}"))
+    if page + 1 < total_pages:
+        navigation.append(InlineKeyboardButton("التالي ➡️", callback_data=f"adm_pay_page:{page + 1}"))
+    if navigation:
+        rows.append(navigation)
+
+    start_page = max(0, min(page - 4, total_pages - 10))
+    end_page = min(total_pages, start_page + 10)
+    page_buttons = []
+    for page_index in range(start_page, end_page):
+        label = f"【{page_index + 1}】" if page_index == page else str(page_index + 1)
+        page_buttons.append(InlineKeyboardButton(label, callback_data=f"adm_pay_page:{page_index}"))
+    for index in range(0, len(page_buttons), 5):
+        rows.append(page_buttons[index:index + 5])
+
+    rows.append([
+        InlineKeyboardButton("⏳ معلقة", callback_data="adm_pay_filter:pending"),
+        InlineKeyboardButton("✅ مقبولة", callback_data="adm_pay_filter:approved"),
+        InlineKeyboardButton("❌ مرفوضة", callback_data="adm_pay_filter:rejected"),
+    ])
+    rows.append([
+        InlineKeyboardButton("📚 الكل", callback_data="adm_pay_filter:all"),
+        InlineKeyboardButton("🔎 بحث", callback_data="adm_pay_search"),
+        InlineKeyboardButton("🧹 مسح البحث", callback_data="adm_pay_clear"),
+    ])
+    rows.append([InlineKeyboardButton("🔙 رجوع", callback_data="adm_main")])
+    return text, InlineKeyboardMarkup(rows), page
+
+
+def pending_payments_view(page: int = 0):
+    """Preserve the pending-only view API for existing callers."""
+    return payments_view(page=page, status="pending")
+
+
+async def handle_payment_rejection_input(update: Update, context: ContextTypes.DEFAULT_TYPE, reason: str) -> bool:
+    """Store an admin-entered rejection reason and notify the payment owner once."""
+    decision = context.user_data.get("payment_rejection")
+    if not isinstance(decision, dict):
+        return False
+    context.user_data.pop("payment_rejection", None)
+    context.user_data.pop("admin_action", None)
+
+    payment_id = int(decision["payment_id"])
+    user_id = int(decision["user_id"])
+    page = int(decision.get("page", 0))
+    source = str(decision.get("source", "0"))
+    reason = reason.strip()[:1000] or "لم يتم تحديد سبب إضافي."
+    changed = db_decide_payment(
+        payment_id,
+        user_id,
+        approved=False,
+        reject_reason=reason,
+    )
+    if changed:
+        message = (
+            f"❌ تم رفض طلب الدفع رقم #{payment_id}.\n\n"
+            f"السبب: {escape(reason)}\n\n"
+            "إذا كنت ترى أن هناك خطأ، يرجى مراجعة بيانات الدفع والتواصل مع الدعم."
+        )
+        await safe_send(context.bot, user_id, text=message, parse_mode=ParseMode.HTML)
+        result = f"✅ رُفض الطلب #{payment_id} وحُفظ السبب وأُرسل للمستخدم."
+    else:
+        result = f"⚠️ لم يُرفض الطلب #{payment_id} لأنه لم يعد معلقاً؛ قد يكون عولج مسبقاً."
+
+    if source == "notice":
+        source_chat_id = decision.get("source_chat_id")
+        source_message_id = decision.get("source_message_id")
+        if source_chat_id is not None and source_message_id is not None:
+            try:
+                await context.bot.edit_message_text(
+                    chat_id=int(source_chat_id),
+                    message_id=int(source_message_id),
+                    text=result,
+                )
+            except TelegramError:
+                logger.exception("Could not update direct payment-decision notice")
+                await update.effective_message.reply_text(result)
+        else:
+            await update.effective_message.reply_text(result)
+        return True
+    await update.effective_message.reply_text(result)
+    status = str(context.user_data.get("payment_status", "pending"))
+    search = str(context.user_data.get("payment_search", ""))
+    text, keyboard, _ = payments_view(page, status, search)
+    await update.effective_message.reply_text(
+        text,
+        reply_markup=keyboard,
+        parse_mode=ParseMode.HTML,
+    )
+    return True
+
+
+async def bot_can_ban_in_channel(bot, chat_id: int) -> bool:
+    try:
+        me = await bot.get_me()
+        member = await bot.get_chat_member(chat_id=chat_id, user_id=me.id)
+        return (
+            member.status == "creator"
+            or (
+                member.status == "administrator"
+                and bool(getattr(member, "can_restrict_members", False))
+            )
+        )
+    except Exception:
+        logger.exception("Could not verify channel permissions for chat_id=%s", chat_id)
+        return False
+
+
+async def execute_channel_toggle(update, context, target_id: int, report_id: str | None = None):
+    """Toggle actual Telegram ban state across all active, eligible channels and persist a paginated report."""
+    channels = [c for c in db_get_linked_channels() if c["enabled"] and c["can_restrict"]]
+    states = []
+    for ch in channels:
+        try:
+            member = await context.bot.get_chat_member(ch["chat_id"], target_id)
+            states.append((ch, member.status == "kicked", True))
+        except Exception:
+            states.append((ch, False, False))
+    unban_all = bool(states) and all(banned and checked for _, banned, checked in states)
+    if report_id is None:
+        # Initial display is a read-only status card; the button performs the toggle.
+        verb = "رفع الحظر عن الكل" if unban_all else "حظر غير المحظورين"
+        details = [
+            f"{ch['title'] or ch['chat_id']} (ID {ch['chat_id']}): "
+            f"{'محظور فعليًا' if banned else 'غير محظور' if checked else 'تعذّر التحقق من حالته'}"
+            for ch, banned, checked in states
+        ]
+        pages = [
+            f"حالة الحظر من القنوات\nID المستخدم: {target_id}\n"
+            f"المؤهلون: {len(channels)}\nالإجراء المقترح: {verb}\n\n"
+            + "\n\n".join(details[i:i + 5])
+            for i in range(0, max(1, len(details)), 5)
+        ]
+        if not details:
+            pages = [f"حالة الحظر من القنوات\nID المستخدم: {target_id}\nلا توجد قنوات مؤهلة."]
+        report_id = secrets.token_hex(4)
+        db_save_channel_ban_report(report_id, update.effective_user.id, pages)
+        await update.callback_query.message.edit_text(
+            pages[0], reply_markup=channel_ban_report_keyboard(report_id, 0, len(pages))
+        )
+        return
+    verb = "رفع الحظر" if unban_all else "الحظر"
+    await update.callback_query.message.edit_text(f"⏳ جاري {verb} والتحقق من القنوات...")
+    results = []
+    verified = 0
+    failed = 0
+    for ch, banned, checked in states:
+        cid, title = ch["chat_id"], ch["title"] or str(ch["chat_id"])
+        try:
+            if unban_all:
+                await context.bot.unban_chat_member(chat_id=cid, user_id=target_id, only_if_banned=True)
+                member = await context.bot.get_chat_member(chat_id=cid, user_id=target_id)
+                if member.status == "kicked":
+                    raise RuntimeError("ما زال Telegram يعرض حالة المستخدم kicked بعد طلب رفع الحظر")
+                status, detail = "تم رفع الحظر والتحقق", f"حالة Telegram الحالية: {member.status}"
+                db_save_channel_ban_result(target_id, cid, status, detail)
+                verified += 1
+            elif not banned:
+                await context.bot.ban_chat_member(chat_id=cid, user_id=target_id)
+                member = await context.bot.get_chat_member(chat_id=cid, user_id=target_id)
+                if member.status != "kicked":
+                    raise RuntimeError(f"حالة Telegram: {member.status}")
+                status, detail = "نجح", "تم الحظر والتحقق من Telegram"
+                db_save_channel_ban_result(target_id, cid, status, detail)
+                verified += 1
+            else:
+                status, detail = "محظور مسبقًا", "لم يتغير"
+            results.append(f"{title[:45]} (ID {cid}): {status} — {detail}")
+        except Exception as exc:
+            # لا تستبدل سجل حظر ناجح بفشل محاولة لاحقة؛ أبقِ التقرير الحالي للفشل فقط.
+            failed += 1
+            results.append(f"{title[:45]} (ID {cid}): فشل — {str(exc)[:180]}")
+    if verified:
+        db_add_global_ban(target_id, update.effective_user.id)
+    if unban_all:
+        db_remove_global_ban(target_id)
+    summary = (f"تقرير حالة الحظر من القنوات\nID المستخدم: {target_id}\nالإجراء: {verb}\n"
+               f"القنوات المفعّلة والمؤهلة: {len(channels)}\n"
+               f"تم التحقق من الإجراء: {verified}\nفشل أو تعذّر التحقق: {failed}")
+    output = [summary + "\n\n" + "\n\n".join(results[i:i+5]) for i in range(0, len(results), 5)] or [summary + "\nلا توجد قنوات مؤهلة."]
+    report_id = report_id or secrets.token_hex(4)
+    db_save_channel_ban_report(report_id, update.effective_user.id, output)
+    await update.callback_query.message.edit_text(output[0], reply_markup=channel_ban_report_keyboard(report_id, 0, len(output)))
+
+
+@admin_only
+async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    from database import db_clear_support_input_mode
+    if update.effective_user:
+        db_clear_support_input_mode("admin", update.effective_user.id)
+    context.user_data["waiting_code"] = False
+    context.user_data.pop("temporary_payment_token", None)
+    context.user_data.pop("pay_method", None)
+    context.user_data.pop("sub_type", None)
+    context.user_data.pop("admin_action", None)
+    context.user_data.pop("admin_navigation_stack", None)
+    context.user_data.pop("replying_to_user", None)
+    context.user_data.pop("broadcast_temp_minutes", None)
+    context.user_data.pop("broadcast_flow", None)
+
+    text, keyboard = _admin_home_view(update.effective_user.id)
+    await update.message.reply_text(
+        text,
+        reply_markup=keyboard,
+        parse_mode=ParseMode.MARKDOWN,
+    )
+
+async def edit_admin_panel_message(query, user_id: int) -> None:
+    """Return to the dashboard by editing the current admin message."""
+    text, keyboard = _admin_home_view(user_id)
+    await query.edit_message_text(
+        text,
+        reply_markup=keyboard,
+        parse_mode=ParseMode.MARKDOWN,
+    )
+
+
+def _admin_clicked_button_text(message, callback_data: str) -> str:
+    markup = getattr(message, "reply_markup", None)
+    for row in getattr(markup, "inline_keyboard", []) or []:
+        for button in row:
+            if getattr(button, "callback_data", None) == callback_data:
+                return str(getattr(button, "text", ""))
+    return ""
+
+
+def _admin_button_is_back(message, callback_data: str) -> bool:
+    if callback_data in {"adm_back", "adm_main"}:
+        return True
+    label = _admin_clicked_button_text(message, callback_data)
+    return any(word in label for word in ("رجوع", "العودة", "عودة", "إلغاء"))
+
+
+async def _restore_previous_admin_view(query, context) -> bool:
+    stack = context.user_data.setdefault("admin_navigation_stack", [])
+    if not stack:
+        return False
+    snapshot = stack.pop()
+    text = snapshot.get("text")
+    if not isinstance(text, str):
+        return False
+    kwargs = {"reply_markup": snapshot.get("reply_markup")}
+    entities = snapshot.get("entities")
+    if entities:
+        kwargs["entities"] = entities
+    await query.edit_message_text(text, **kwargs)
+    return True
+
+
+def push_admin_view_snapshot(message, context) -> None:
+    """Remember the current admin card before another handler edits it."""
+    current_text = getattr(message, "text", None)
+    if not isinstance(current_text, str):
+        return
+    stack = context.user_data.setdefault("admin_navigation_stack", [])
+    stack.append({
+        "text": current_text,
+        "entities": getattr(message, "entities", None),
+        "reply_markup": getattr(message, "reply_markup", None),
+    })
+    del stack[:-20]
+
+
+async def restore_previous_admin_view(query, context) -> bool:
+    return await _restore_previous_admin_view(query, context)
+
+
+async def handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    data = query.data
+    if update.effective_user.id not in ADMIN_IDS:
+        logger.warning("Rejected admin callback from user_id=%s", update.effective_user.id)
+        return
+    message = query.message
+    legacy_offer_home_back = (
+        data == "adm_back"
+        and str(getattr(message, "text", "") or "").startswith("🎁 إدارة العروض")
+    )
+    if data == "offer_admin:admin_home" or legacy_offer_home_back:
+        for key in ("admin_action", "payment_rejection", "broadcast_flow", "broadcast_temp_minutes", "replying_to_user", "offer_admin_flow"):
+            context.user_data.pop(key, None)
+        context.user_data.pop("admin_navigation_stack", None)
+        await edit_admin_panel_message(query, update.effective_user.id)
+        return
+    if data.startswith("offer_admin:"):
+        action = data.split(":", 2)[1]
+        if action == "home":
+            # Offer pages have explicit destinations; discard stale generic admin snapshots.
+            context.user_data.pop("admin_navigation_stack", None)
+        if action not in {"create", "setting", "reject", "visa_link", "skip_details"}:
+            context.user_data.pop("offer_admin_flow", None)
+        await remember_offer_admin_prompt(update, context)
+        await offer_admin_callback(update, context, data)
+        return
+    # Reply entry/cancel and notification opens are support actions, not
+    # navigation steps; snapshots here can restore stale prompts or alerts.
+    support_in_place_callback = data.startswith((
+        "adm_conversation:send:",
+        "adm_conversation:cancel:",
+        "adm_conversation:notify:",
+    ))
+    if not support_in_place_callback and _admin_button_is_back(message, data):
+        for key in ("admin_action", "payment_rejection", "broadcast_flow", "broadcast_temp_minutes", "replying_to_user", "offer_admin_flow"):
+            context.user_data.pop(key, None)
+        if await _restore_previous_admin_view(query, context):
+            return
+        if data in {"adm_back", "adm_main"}:
+            await edit_admin_panel_message(query, update.effective_user.id)
+            return
+    elif not support_in_place_callback:
+        push_admin_view_snapshot(message, context)
+    if data.startswith("adm_section:"):
+        section = data.split(":", 1)[1]
+        text, keyboard = _admin_section_view(section, update.effective_user.id)
+        await query.edit_message_text(text, reply_markup=keyboard)
+        return
+    if data == "adm_support_link":
+        bot_user = await context.bot.get_me()
+        link = f"https://t.me/{bot_user.username}?start=support" if bot_user.username else "تعذر تحديد اسم مستخدم البوت."
+        await query.edit_message_text(f"رابط الدعم الثابت:\n<code>{escape(link)}</code>\n\nقد يحتاج المستخدم الجديد إلى الضغط على Start أول مرة.", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 لوحة الإدارة", callback_data="adm_main")]]))
+        return
+    if data.startswith(("adm_monitored:", "adm_tickets:", "adm_ticket:", "adm_conversations:", "adm_conversation:")):
+        if data.startswith("adm_monitored:"):
+            from handlers.monitoring import handle_monitored_callback
+            await handle_monitored_callback(update, context, data)
+            return
+        await handle_support_admin_callback(update, context, data)
+        return
+    if data == "adm_payment_gateways":
+        await query.edit_message_text(
+            "اختر بوابة الدفع التي تريد إعدادها:",
+            reply_markup=payment_gateways_keyboard(),
+        )
+        return
+    if data.startswith("adm_vd:"):
+        action = data.split(":", 1)[1]
+        details = db_get_variable_payment_details()
+        if action == "menu":
+            bot_user = await context.bot.get_me()
+            permanent_url = f"https://t.me/{bot_user.username}?start=payment_details" if bot_user.username else "اسم المستخدم غير مضبوط للبوت"
+            await query.edit_message_text(
+                "صفحة التفاصيل المتغيرة\n"
+                "الرابط الدائم الذي ترسله للمستخدمين:\n"
+                f"<code>{escape(permanent_url)}</code>\n\n"
+                "أضف النص المنسق كما يظهر في Telegram، واضبط رابط الزر المتغير.",
+                reply_markup=variable_details_keyboard(),
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        if action == "text":
+            current_text = str(details.get("text") or "")
+            if current_text:
+                try:
+                    entities = [
+                        MessageEntity.de_json(item, context.bot)
+                        for item in details.get("entities", [])
+                    ]
+                except Exception:
+                    logger.exception("Could not restore variable payment text entities")
+                    entities = []
+                display_text = current_text
+            else:
+                entities = []
+                display_text = "لم تقم بإضافة نص بعد."
+            await query.edit_message_text(
+                display_text,
+                entities=entities or None,
+                reply_markup=variable_details_text_keyboard(bool(current_text)),
+            )
+            return
+        if action in {"edit_text", "new_text"}:
+            current_text = str(details.get("text") or "")
+            field = "text" if action == "edit_text" or not current_text else "append_text"
+            context.user_data["admin_action"] = {
+                "type": "variable_details", "field": field
+            }
+            prompt = (
+                "أرسل النص الجديد الآن. سيُضاف أسفل النص الحالي مع الحفاظ على تنسيق Telegram."
+                if field == "append_text" else
+                "أرسل النص الشَرحي الآن. سيُحفظ تنسيق الخط والروابط كما تظهر في Telegram."
+            )
+            await query.edit_message_text(
+                prompt,
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("🔙 رجوع", callback_data="adm_vd:text")
+                ]]),
+            )
+            return
+        if action == "delete_text":
+            db_set_variable_payment_details("", [])
+            await query.edit_message_text(
+                "تم حذف النص الشَرحي الحالي.\n\nلم تقم بإضافة نص بعد.",
+                reply_markup=variable_details_text_keyboard(False),
+            )
+            return
+        if action == "url":
+            url = str(details.get("url") or "")
+            text = "الرابط الحالي:\n" + (escape(url) if url else "لم يتم ضبط رابط بعد.")
+            await query.edit_message_text(
+                text,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("تغيير الرابط", callback_data="adm_vd:change_url")],
+                    [InlineKeyboardButton("🔙 رجوع", callback_data="adm_vd:menu")],
+                ]),
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        if action == "change_url":
+            context.user_data["admin_action"] = {
+                "type": "variable_details", "field": "url"
+            }
+            await query.edit_message_text(
+                "أرسل رابط HTTPS الجديد. سيظهر للمستخدم كزر أسفل تفاصيل الصفحة.",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("🔙 رجوع", callback_data="adm_vd:url")
+                ]]),
+            )
+            return
+        await query.edit_message_text("الخيار غير معروف.", reply_markup=variable_details_keyboard())
+        return
+    if data.startswith("adm_pghs:"):
+        try:
+            _, gateway, status, raw_page = data.split(":", 3)
+            page = int(raw_page)
+        except (ValueError, TypeError):
+            await query.answer("بيانات البحث غير صالحة.", show_alert=True)
+            return
+        if gateway not in GATEWAY_NAMES or status not in PAYMENT_HISTORY_STATUSES:
+            await query.answer("بوابة أو حالة غير صالحة.", show_alert=True)
+            return
+        context.user_data["admin_action"] = {
+            "type": "payment_link_history_search",
+            "gateway": gateway,
+            "status": status,
+            "page": page,
+            "chat_id": query.message.chat_id,
+            "message_id": query.message.message_id,
+        }
+        await query.answer()
+        await query.edit_message_text(
+            "أرسل رقم الرابط أو ID المستخدم للبحث في السجل.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("🔙 رجوع للسجل", callback_data=f"adm_pgh:{gateway}:{status}:{page}")
+            ]]),
+        )
+        return
+    if data.startswith("adm_pghc:"):
+        try:
+            _, gateway, status = data.split(":", 2)
+        except ValueError:
+            await query.answer("بيانات الفلتر غير صالحة.", show_alert=True)
+            return
+        if gateway not in GATEWAY_NAMES or status not in PAYMENT_HISTORY_STATUSES:
+            await query.answer("بوابة أو حالة غير صالحة.", show_alert=True)
+            return
+        context.user_data.setdefault("payment_link_history_search", {}).pop(gateway, None)
+        await query.answer("تم مسح البحث.")
+        await render_payment_link_history_message(
+            context.bot, query.message.chat_id, query.message.message_id,
+            gateway, status, 0, "",
+        )
+        return
+    if data.startswith("adm_pgd:"):
+        try:
+            _, gateway, raw_seq, status, raw_page = data.split(":", 4)
+            link_seq, page = int(raw_seq), int(raw_page)
+        except (ValueError, TypeError):
+            await query.answer("بيانات الرابط غير صالحة.", show_alert=True)
+            return
+        if gateway not in GATEWAY_NAMES or status not in PAYMENT_HISTORY_STATUSES:
+            await query.answer("بوابة أو حالة غير صالحة.", show_alert=True)
+            return
+        record = db_get_payment_link_history_by_sequence(gateway, link_seq)
+        if not record:
+            await query.answer("لم أجد هذا الرابط في السجل.", show_alert=True)
+            return
+        events = db_get_payment_link_events(gateway, link_seq)
+        event_labels = {
+            "created": "إنشاء الرابط",
+            "migrated": "ترحيل سجل سابق",
+            "opened": "فتح الرابط",
+            "submitted": "إرسال رقم العملية",
+            "expired": "انتهاء الصلاحية",
+            "approved": "قبول الدفع",
+            "rejected": "رفض الدفع",
+        }
+        event_lines = [
+            f"• {escape(event_labels.get(item['event'], item['event']))} — "
+            f"{escape(_format_damascus_time(item['created_at']))}"
+            for item in events
+        ]
+        detail_text = (
+            f"<b>تفاصيل الرابط #{link_seq} — {escape(GATEWAY_NAMES[gateway])}</b>\n\n"
+            f"{_history_card(record, gateway)}\n\n"
+            "<b>سجل الأحداث</b>\n" + ("\n".join(event_lines) if event_lines else "لا توجد أحداث مسجلة.")
+        )
+        await query.answer()
+        await query.edit_message_text(
+            detail_text,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("🔙 رجوع لسجل الروابط", callback_data=f"adm_pgh:{gateway}:{status}:{page}")
+            ]]),
+        )
+        return
+    if data.startswith("adm_pgh:"):
+        try:
+            _, gateway, status, raw_page = data.split(":", 3)
+            page = int(raw_page)
+        except (ValueError, TypeError):
+            await query.answer("بيانات سجل الروابط غير صالحة.", show_alert=True)
+            return
+        if gateway not in GATEWAY_NAMES or status not in PAYMENT_HISTORY_STATUSES:
+            await query.answer("بوابة أو حالة غير صالحة.", show_alert=True)
+            return
+        context.user_data.pop("admin_action", None)
+        search = context.user_data.get("payment_link_history_search", {}).get(gateway, "")
+        await query.answer()
+        await render_payment_link_history_message(
+            context.bot, query.message.chat_id, query.message.message_id,
+            gateway, status, page, search,
+        )
+        return
+    if data.startswith("adm_pg_link:"):
+        try:
+            _, gateway, raw_seq, raw_page = data.split(":", 3)
+            link_seq, page = int(raw_seq), int(raw_page)
+        except (ValueError, TypeError):
+            await query.answer("بيانات الرابط غير صالحة.", show_alert=True)
+            return
+        if gateway not in GATEWAY_NAMES:
+            await query.answer("بوابة الدفع غير معروفة.", show_alert=True)
+            return
+        db_refresh_expired_temporary_payment_links(gateway)
+        record = db_get_payment_link_history_by_sequence(gateway, link_seq)
+        if not record:
+            await query.answer("لم أجد الرابط في السجل.", show_alert=True)
+            return
+        live_link = next(
+            (item for item in db_get_active_temporary_payment_links(gateway)
+             if int(item["link_seq"]) == link_seq),
+            None,
+        )
+        state = _history_status_label(record["status"])
+        user_id = record.get("claimed_user_id")
+        text = (
+            f"<b>بطاقة الرابط #{link_seq} — {escape(GATEWAY_NAMES[gateway])}</b>\n\n"
+            f"الحالة: <b>{escape(state)}</b>\n"
+            f"ID المستخدم: <code>{user_id if user_id else 'لم يفتح الرابط'}</code>\n"
+            f"رقم طلب الدفع: <code>{record.get('payment_id') or 'لا يوجد بعد'}</code>\n"
+            f"وقت الإنشاء: {escape(_format_damascus_time(record['created_at']))}\n"
+            f"المدة: {int(record['duration_minutes'])} دقيقة\n"
+            f"الانتهاء: {escape(_format_damascus_time(record['expires_at']))}\n"
+            f"{escape(_history_price_line(gateway, record))}\n"
+            f"آخر تحديث: {escape(_format_damascus_time(record['last_updated_at']))}\n\n"
+            + ("الرابط ما زال ساريًا." if live_link else "هذا الرابط لم يعد فعالًا.")
+        )
+        cached_url = context.user_data.get("generated_payment_links", {}).get(f"{gateway}:{link_seq}")
+        if cached_url and live_link:
+            text += "\n\n" + gateway_share_text(gateway, cached_url)
+        await query.answer("تم تحديث بيانات الرابط.")
+        await query.edit_message_text(
+            text,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔄 تحديث البطاقة", callback_data=f"adm_pg_link:{gateway}:{link_seq}:{page}")],
+                [InlineKeyboardButton("🔙 رجوع إلى الروابط الفعالة", callback_data=f"adm_pg:{gateway}:active:{page}")],
+            ]),
+        )
+        return
+    if data.startswith("adm_pg_copy:"):
+        try:
+            _, gateway, raw_seq = data.split(":", 2)
+            sequence = int(raw_seq)
+        except (ValueError, TypeError):
+            await query.answer("بيانات الرابط غير صالحة.", show_alert=True)
+            return
+        if gateway not in GATEWAY_NAMES:
+            await query.answer("بوابة الدفع غير معروفة.", show_alert=True)
+            return
+        link_key = f"{gateway}:{sequence}"
+        url = context.user_data.get("generated_payment_links", {}).get(link_key)
+        if not url:
+            await query.answer("تعذر استرجاع الرابط. أنشئ رابطًا جديدًا.", show_alert=True)
+            return
+        await query.answer("أرسلت لك الرسالة المنسقة الجاهزة للمشاركة.")
+        await query.message.reply_text(
+            gateway_copy_text(gateway, url),
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+        return
+    if data.startswith("adm_pg_send:"):
+        _, gateway, raw_seq = data.split(":", 2)
+        seq = int(raw_seq)
+        link_key = f"{gateway}:{seq}"
+        url = context.user_data.get("generated_payment_links", {}).get(link_key)
+        if not url:
+            await query.edit_message_text(
+                "تعذر استرجاع الرابط من جلسة البوت. أنشئ رابطًا جديدًا ثم أرسله.",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("🔙 رجوع", callback_data=f"adm_pg:{gateway}")
+                ]]),
+            )
+            return
+        context.user_data["admin_action"] = {
+            "type": "payment_gateway", "field": "send_recipient",
+            "gateway": gateway, "url": url,
+            "chat_id": query.message.chat_id,
+            "message_id": query.message.message_id,
+        }
+        await query.edit_message_text(
+            "أرسل ID المستخدم أو @username. يجب أن يكون المستخدم قد بدأ البوت من قبل، ويجب أن يكون @username مسجلًا في قاعدة مستخدمي البوت.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("🔙 رجوع", callback_data=f"adm_pg:{gateway}")
+            ]]),
+        )
+        return
+    if data.startswith("adm_pg:"):
+        context.user_data.pop("admin_action", None)
+        parts = data.split(":")
+        gateway = parts[1] if len(parts) > 1 else ""
+        if gateway not in GATEWAY_NAMES:
+            await query.edit_message_text(
+                "بوابة الدفع غير معروفة.",
+                reply_markup=payment_gateways_keyboard(),
+            )
+            return
+        if len(parts) == 2:
+            settings = db_get_payment_gateway_settings(gateway)
+            await query.edit_message_text(
+                payment_gateway_settings_text(gateway, settings),
+                reply_markup=payment_gateway_settings_keyboard(gateway, settings),
+            )
+            return
+        action = parts[2]
+        if action == "prices":
+            context.user_data["admin_action"] = {
+                "type": "payment_gateway", "gateway": gateway, "field": "prices",
+                "chat_id": query.message.chat_id,
+                "message_id": query.message.message_id,
+            }
+            prompt = (
+                "أرسل السعرين بهذا الترتيب، كل سعر في سطر:\nالسعر بالليرة السورية (يمكن كتابة الفاصلة مثل 100,000)\nالسعر بالدولار"
+                if gateway == "sham" else
+                "أرسل السعر بالدولار فقط."
+                if gateway == "visa" else
+                "أرسل السعر بالليرة السورية فقط."
+            )
+            await query.edit_message_text(
+                prompt,
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("🔙 رجوع", callback_data=f"adm_pg:{gateway}")
+                ]]),
+            )
+            return
+        if action in {"active", "refresh"}:
+            try:
+                page = max(0, int(parts[3])) if len(parts) > 3 else 0
+            except ValueError:
+                page = 0
+            refreshed_count = db_refresh_expired_temporary_payment_links(gateway)
+            await query.answer(f"تم تحديث التتبع؛ {refreshed_count} رابط انتهت صلاحيته.")
+            links = db_get_active_temporary_payment_links(gateway)
+            page_size = 5
+            total_pages = max(1, (len(links) + page_size - 1) // page_size)
+            page = min(page, total_pages - 1)
+            selected = links[page * page_size:(page + 1) * page_size]
+            if not selected:
+                text = f"الروابط الفعالة حاليًا — {GATEWAY_NAMES[gateway]}\nلا توجد روابط سارية الآن."
+            else:
+                cards = []
+                for item in selected:
+                    state = {"active": "لم يفتحها أحد", "claimed": "فتحها المستخدم", "submitted": "تم إرسال رقم العملية"}.get(item["status"], item["status"])
+                    user_id = item.get("claimed_user_id")
+                    cards.append(
+                        f"<b>رابط #{item['link_seq']}</b>\n"
+                        f"الحالة: {escape(state)}\n"
+                        f"ID المستخدم: <code>{user_id if user_id else 'لم يفتحها أحد'}</code>\n"
+                        f"رقم طلب الدفع: <code>{item.get('payment_id') or 'لا يوجد بعد'}</code>\n"
+                        f"أُنشئ: {escape(_format_damascus_time(item['created_at']))}\n"
+                        f"مدة الصلاحية: {int(item['duration_minutes'])} دقيقة\n"
+                        f"الانتهاء: {escape(_format_damascus_time(item['expires_at']))}"
+                    )
+                text = (
+                    f"<b>الروابط الفعالة — {escape(GATEWAY_NAMES[gateway])}</b>\n"
+                    f"الصفحة {page + 1} من {total_pages}\n\n" + "\n\n────────────\n\n".join(cards)
+                )
+            text += f"\n\nتم تحديث التتبع؛ روابط انتهت منذ آخر تحديث: {refreshed_count}."
+            await query.edit_message_text(
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=active_links_keyboard(gateway, page, total_pages, selected),
+            )
+            return
+        if action in {"code", "duration", "visa_info"}:
+            if action == "visa_info" and gateway != "visa":
+                await query.edit_message_text(
+                    "هذا الإعداد مخصص لبوابة الفيزا.",
+                    reply_markup=payment_gateways_keyboard(),
+                )
+                return
+            if action == "code" and gateway not in {"sham", "syriatel"}:
+                await query.edit_message_text(
+                    "هذا الإعداد مخصص لشام كاش وسيريتل كاش.",
+                    reply_markup=payment_gateways_keyboard(),
+                )
+                return
+            prompts = {
+                "code": "أرسل كود التحويل الذي سيظهر للمستخدم. سيُحفظ لاستخدامه في الروابط الجديدة.",
+                "duration": "أرسل مدة صلاحية الرابط بالدقائق، من 1 إلى 1440. القيمة الافتراضية 10 دقائق.",
+                "visa_info": (
+                    "أرسل سطرين فقط:\n"
+                    "السطر الأول: الكلمة التي ستظهر للمستخدم بخط عريض.\n"
+                    "السطر الثاني: رابط صفحة الدفع الآمنة ويجب أن يبدأ بـ https://\n\n"
+                    "يجب تحديث المعلومات قبل إنشاء كل رابط فيزا. لا ترسل أرقام بطاقات أو رموز CVV إلى البوت."
+                ),
+            }
+            context.user_data["admin_action"] = {
+                "type": "payment_gateway",
+                "gateway": gateway,
+                "field": action,
+                "chat_id": query.message.chat_id,
+                "message_id": query.message.message_id,
+            }
+            context.user_data.pop("replying_to_user", None)
+            await query.edit_message_text(
+                prompts[action],
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("🔙 رجوع", callback_data=f"adm_pg:{gateway}")
+                ]]),
+            )
+            return
+        if action == "generate":
+            card_text, keyboard, _is_error = await create_gateway_link_card(
+                context,
+                gateway,
+            )
+            await query.edit_message_text(
+                card_text,
+                reply_markup=keyboard,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+            return
+        await query.edit_message_text(
+            "الخيار غير معروف.",
+            reply_markup=payment_gateways_keyboard(),
+        )
+        return
+    if data.startswith("adm_cbr:"):
+        try:
+            _, report_id, raw_page = data.split(":", 2)
+            page = int(raw_page)
+        except ValueError:
+            await query.message.reply_text("زر الصفحة غير صالح.")
+            return
+
+        pages = db_get_channel_ban_report(
+            report_id,
+            update.effective_user.id,
+        )
+        if not pages:
+            await query.message.reply_text(
+                "انتهت صلاحية بيانات هذا التقرير. أعد تنفيذ الحظر لعرض تقرير جديد."
+            )
+            return
+
+        page = max(0, min(page, len(pages) - 1))
+
+        await query.edit_message_text(
+            pages[page],
+            reply_markup=channel_ban_report_keyboard(
+                report_id,
+                page,
+                len(pages),
+            ),
+        )
+        return
+    if data == "adm_cbr_back":
+        await edit_admin_panel_message(query, update.effective_user.id)
+        return
+    if data == "adm_broadcast":
+        keyboard = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(
+                    "📣 رسالة جماعية",
+                    callback_data="adm_broadcast_normal",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    "⏱ رسالة جماعية مؤقتة",
+                    callback_data="adm_broadcast_temporary",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    "❌ إلغاء والعودة للوحة الأدمن",
+                    callback_data="adm_main",
+                ),
+            ],
+        ])
+        await query.edit_message_text(
+            "اختر نوع الرسالة الجماعية:",
+            reply_markup=keyboard,
+        )
+        return
+    if data == "adm_broadcast_normal":
+        context.user_data["admin_action"] = "broadcast_normal"
+        context.user_data["broadcast_flow"] = {
+            "kind": "normal",
+            "chat_id": query.message.chat_id,
+            "message_id": query.message.message_id,
+            "minutes": 0,
+        }
+        await query.edit_message_text(
+            "أرسل الآن نص الرسالة الجماعية.\n"
+            "ستصل الرسالة للمستخدمين غير المحظورين من البوت.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    "❌ إلغاء ورجوع",
+                    callback_data="adm_main",
+                )
+            ]]),
+        )
+        return
+    if data == "adm_broadcast_temporary":
+        context.user_data["broadcast_flow"] = {
+            "kind": "temporary",
+            "step": "duration",
+            "chat_id": query.message.chat_id,
+            "message_id": query.message.message_id,
+            "minutes": 0,
+        }
+        context.user_data["admin_action"] = "broadcast_temp_duration"
+        await query.edit_message_text(
+            "أرسل مدة بقاء الرسالة بالدقائق.\n"
+            "المدة المسموحة من 1 إلى 2879 دقيقة.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    "❌ إلغاء ورجوع",
+                    callback_data="adm_main",
+                )
+            ]]),
+        )
+        return
+    if data == "adm_bot_bans" or data.startswith("adm_bot_bans_page:"):
+        page = 0
+        if data.startswith("adm_bot_bans_page:"):
+            try:
+                page = max(0, int(data.split(":", 1)[1]))
+            except ValueError:
+                await query.edit_message_text("رقم الصفحة غير صالح.")
+                return
+        page_size = 20
+        total = db_count_bot_bans()
+        total_pages = max(1, (total + page_size - 1) // page_size)
+        page = min(page, total_pages - 1)
+
+        banned_users = db_get_bot_bans(
+            limit=page_size,
+            offset=page * page_size,
+        )
+
+        if not banned_users:
+            text = "لا يوجد مستخدمون محظورون من البوت."
+        else:
+            cards = []
+
+            for item in banned_users:
+                name = " ".join(
+                    part for part in (
+                        item["first_name"],
+                        item["last_name"],
+                    ) if part
+                ) or "اسم غير مسجل"
+
+                username = (
+                    f"@{item['username']}"
+                    if item["username"]
+                    else "بدون يوزرنيم"
+                )
+
+                # علامة LRM تجعل بداية كل بطاقة واتجاهها العام من اليسار.
+                # وعلامتا LRI/PDI تعزلان اليوزرنيم والـID عن اتجاه العربية.
+                cards.append(
+                    "\u200e"
+                    f"Name: {escape(name)}\n"
+                    f"Username: \u2066{escape(username)}\u2069\n"
+                    f"ID: <code>{item['user_id']}</code>"
+                )
+
+            text = (
+                f"📋 المحظورون من البوت: {total}\n"
+                f"الصفحة {page + 1} من {total_pages}\n\n"
+                + "\n\n".join(cards)
+            )
+
+        await query.edit_message_text(
+            text,
+            reply_markup=bot_bans_page_keyboard(page, total_pages),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    
+    if data == "adm_channels":
+        channels = db_get_linked_channels()
+        if not channels:
+            text = (
+                "لا توجد قنوات مسجلة بعد.\n"
+                "اضغط «ربط قناة قديمة» وأرسل @username أو chat ID."
+            )
+        else:
+            text = (
+                "القنوات المسجلة:\n"
+                "اضغط على القناة لتفعيلها أو إيقافها للحظر الجماعي."
+            )
+        await query.edit_message_text(
+            text,
+            reply_markup=linked_channels_keyboard(channels),
+        )
+        return
+
+    if data.startswith("adm_ch_toggle:"):
+        try:
+            chat_id = int(data.split(":", 1)[1])
+        except ValueError:
+            await query.edit_message_text("معرّف القناة غير صالح.")
+            return
+
+        db_toggle_linked_channel(chat_id)
+        channels = db_get_linked_channels()
+        await query.edit_message_text(
+            "تم تحديث التحديد. القنوات المفعّلة ستدخل في الحظر الجماعي.",
+            reply_markup=linked_channels_keyboard(channels),
+        )
+        return
+
+    if data == "adm_ch_add":
+        context.user_data["admin_action"] = "link_channel"
+        await query.edit_message_text(
+            "أرسل الآن @username للقناة العامة أو chat ID مثل -1001234567890.\n"
+            "يجب أن يكون البوت أدمنًا فيها.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    "❌ إلغاء والعودة للوحة الأدمن",
+                    callback_data="adm_main",
+                )
+            ]]),
+        )
+        return
+
+    if data == "adm_ban_channels":
+        context.user_data["admin_action"] = "channel_ban"
+        await query.edit_message_text(
+            "أرسل ID أو @username مسجلًا في قاعدة بيانات البوت، أو أعد توجيه رسالة تظهر هوية مرسلها.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    "❌ إلغاء والعودة للوحة الأدمن",
+                    callback_data="adm_main",
+                )
+            ]]),
+        )
+        return
+
+    if data.startswith("adm_ban_confirm:"):
+        try: target_id = int(data.split(":", 1)[1])
+        except ValueError:
+            await query.edit_message_text("معرّف المستخدم غير صالح."); return
+        await execute_channel_toggle(update, context, target_id)
+        return
+    if data.startswith("adm_cbs:"):
+        context.user_data["admin_action"] = "channel_ban"
+        await query.message.reply_text(
+            "أرسل ID أو @username مسجلًا في قاعدة بيانات البوت، أو أعد توجيه رسالة تظهر هوية مرسلها.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("❌ إلغاء والعودة للوحة الأدمن", callback_data="adm_main")
+            ]]),
+        )
+        return
+    if data.startswith("adm_cbt:"):
+        report_id = data.split(":", 1)[1]
+        saved = db_get_channel_ban_report(report_id, update.effective_user.id)
+        if not saved:
+            await query.message.reply_text("تعذر العثور على التقرير المحفوظ.")
+            return
+        import re
+        match = re.search(r"ID المستخدم:\s*(\d+)", "\n".join(saved))
+        if not match:
+            await query.message.reply_text("بيانات التقرير المحفوظ غير صالحة.")
+            return
+        await execute_channel_toggle(update, context, int(match.group(1)), report_id)
+        return
+    if data == "adm_main":
+        await edit_admin_panel_message(query, update.effective_user.id)
+        return
+
+    elif data == "adm_stats":
+        stats = db_get_stats()
+
+        week_change = stats["new_week"] - stats["new_previous_week"]
+
+        if stats["new_previous_week"] > 0:
+            week_change_percent = (
+                week_change / stats["new_previous_week"]
+            ) * 100
+            week_comparison = (
+                f"{week_change:+d} مستخدم "
+                f"({week_change_percent:+.1f}%) مقارنة بالأسبوع السابق"
+            )
+        elif stats["new_week"] > 0:
+            week_comparison = (
+                f"+{week_change} مستخدم — لا توجد تسجيلات في الأسبوع السابق للمقارنة"
+            )
+        else:
+            week_comparison = "لا يوجد تغيير"
+
+        text = (
+            "📊 *إحصائيات البوت التفصيلية*\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+
+            "👥 *المستخدمون والاشتراكات*\n"
+            f"إجمالي المستخدمين: `{stats['total']}`\n"
+            f"اشتراكات VIP الفعّالة: `{stats['vip_active']}`\n"
+            f"محظورون من البوت: `{stats['bot_banned']}`\n\n"
+
+            "📈 *نمو المستخدمين*\n"
+            f"تسجيلات اليوم: `{stats['new_today']}`\n"
+            f"آخر 7 أيام: `{stats['new_week']}`\n"
+            f"الأسبوع السابق: `{stats['new_previous_week']}`\n"
+            f"التغيّر: `{week_comparison}`\n"
+            f"آخر 30 يومًا: `{stats['new_month']}`\n\n"
+
+            "💳 *طلبات الدفع هذا الشهر*\n"
+            f"بانتظار الموافقة: `{stats['pending']}`\n"
+            f"تمت الموافقة: `{stats['approved_this_month']}`\n"
+            f"تم الرفض: `{stats['rejected_this_month']}`\n\n"
+
+            "📡 *القنوات المرتبطة*\n"
+            f"إجمالي القنوات: `{stats['linked_channels']}`\n"
+            f"القنوات المفعّلة: `{stats['enabled_channels']}`\n"
+            f"مؤهلة للحظر: `{stats['eligible_channels']}`\n\n"
+
+            "📣 *الرسائل الجماعية — الإجمالي المسجل*\n"
+            f"تم الإرسال: `{stats['broadcast_sent']}`\n"
+            f"فشل الإرسال: `{stats['broadcast_failed']}`"
+        )
+
+        keyboard = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(
+                    "🔄 تحديث الإحصائيات",
+                    callback_data="adm_stats",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    "🔙 رجوع",
+                    callback_data="adm_main",
+                ),
+            ],
+        ])
+
+        await query.answer("تم تحديث الإحصائيات.")
+        await query.edit_message_text(
+            text,
+            reply_markup=keyboard,
+            parse_mode=ParseMode.MARKDOWN,
+        )
+    elif data == "adm_backup":
+        await query.answer("⏳ جارٍ إعداد النسخة الاحتياطية...")
+        backup_sent = await backup_database(context)
+
+        if backup_sent:
+            result_text = "✅ تم إرسال النسخة الاحتياطية لقناة الأرشيف."
+        else:
+            result_text = (
+                "❌ تعذّر إرسال النسخة الاحتياطية. "
+                "تحقق من وجود قاعدة البيانات وصلاحية قناة الأرشيف."
+            )
+
+        if query.message:
+            await query.message.reply_text(result_text)
+
+    elif data == "adm_pending":
+        context.user_data["payment_status"] = "pending"
+        context.user_data["payment_search"] = ""
+        text, keyboard, _ = payments_view()
+        await query.answer()
+        await query.edit_message_text(text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
+
+    elif data.startswith("adm_pay_page:"):
+        try:
+            page = max(0, int(data.split(":", 1)[1]))
+        except ValueError:
+            await query.answer("رقم الصفحة غير صالح.", show_alert=True)
+            return
+        status = str(context.user_data.get("payment_status", "pending"))
+        search = str(context.user_data.get("payment_search", ""))
+        text, keyboard, _ = payments_view(page, status, search)
+        await query.answer()
+        await query.edit_message_text(text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
+
+    elif data.startswith("adm_pay_filter:"):
+        status = data.split(":", 1)[1]
+        if status not in {"pending", "approved", "rejected", "all"}:
+            await query.answer("حالة الفلترة غير صالحة.", show_alert=True)
+            return
+        context.user_data["payment_status"] = status
+        text, keyboard, _ = payments_view(0, status, context.user_data.get("payment_search", ""))
+        await query.answer()
+        await query.edit_message_text(text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
+
+    elif data == "adm_pay_search":
+        context.user_data["admin_action"] = "payment_search"
+        await query.answer()
+        await query.edit_message_text(
+            "أرسل كلمة البحث أو رقم الطلب أو ID المستخدم أو اليوزرنيم أو كود الدفع.\n"
+            "للإلغاء اضغط رجوع إلى لوحة الإدارة.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("🔙 رجوع", callback_data="adm_pending")
+            ]]),
+        )
+
+    elif data == "adm_pay_clear":
+        context.user_data["payment_search"] = ""
+        status = str(context.user_data.get("payment_status", "pending"))
+        text, keyboard, _ = payments_view(0, status, "")
+        await query.answer("تم مسح كلمة البحث.")
+        await query.edit_message_text(text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
+
+    elif data.startswith("adm_pay_no_default:"):
+        try:
+            _, raw_payment_id, raw_user_id, source = data.split(":")
+            payment_id = int(raw_payment_id)
+            user_id = int(raw_user_id)
+            page = 0 if source == "notice" else int(source)
+        except (ValueError, TypeError):
+            await query.answer("بيانات الطلب غير صالحة.", show_alert=True)
+            return
+        changed = db_decide_payment(
+            payment_id,
+            user_id,
+            approved=False,
+            reject_reason="لم يتم تحديد سبب إضافي.",
+        )
+        context.user_data.pop("admin_action", None)
+        if changed:
+            await safe_send(
+                context.bot,
+                user_id,
+                text=f"❌ تم رفض طلب الدفع رقم #{payment_id}.\n\n"
+                     "السبب: لم يتم تحديد سبب إضافي.\n\n"
+                     "إذا كنت ترى أن هناك خطأ، يرجى مراجعة بيانات الدفع والتواصل مع الدعم.",
+            )
+            await query.answer("تم رفض الطلب وإبلاغ المستخدم.")
+        else:
+            await query.answer("هذا الطلب لم يعد معلقاً؛ ربما عولج سابقاً.", show_alert=True)
+        if source == "notice":
+            await query.edit_message_text(
+                f"{'✅ رُفض' if changed else '⚠️ لم يعد معلقاً'} طلب الدفع #{payment_id}."
+            )
+            return
+        status = str(context.user_data.get("payment_status", "pending"))
+        search = str(context.user_data.get("payment_search", ""))
+        text, keyboard, _ = payments_view(page, status, search)
+        await query.edit_message_text(text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
+
+    elif data.startswith("adm_pay_ok:") or data.startswith("adm_pay_no:"):
+        try:
+            action, raw_payment_id, raw_user_id, source = data.split(":")
+            payment_id = int(raw_payment_id)
+            user_id = int(raw_user_id)
+
+            is_direct_notice = source == "notice"
+            page = 0 if is_direct_notice else int(source)
+
+        except (ValueError, TypeError):
+            logger.warning("Malformed payment decision callback: %s", data)
+            await query.answer("بيانات الطلب غير صالحة.", show_alert=True)
+            return
+
+        approved = data.startswith("adm_pay_ok:")
+        if not approved:
+            context.user_data["payment_rejection"] = {
+                "payment_id": payment_id,
+                "user_id": user_id,
+                "page": page,
+                "source": source,
+                "source_chat_id": query.message.chat_id if query.message else None,
+                "source_message_id": query.message.message_id if query.message else None,
+            }
+            context.user_data["admin_action"] = "payment_rejection_reason"
+            await query.answer()
+            await query.edit_message_text(
+                f"اكتب سبب رفض طلب الدفع #{payment_id}، أو استخدم السبب الافتراضي.",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton(
+                        "رفض دون سبب إضافي",
+                        callback_data=f"adm_pay_no_default:{payment_id}:{user_id}:{source}",
+                    )
+                ], [InlineKeyboardButton("❌ إلغاء", callback_data="adm_pending")]]),
+            )
+            return
+        changed = db_decide_payment(
+            payment_id,
+            user_id,
+            approved=approved,
+        )
+
+        if not changed:
+            await query.answer(
+                "هذا الطلب لم يعد معلقاً، ربما عولج سابقاً.",
+                show_alert=True,
+            )
+
+            if is_direct_notice:
+                await query.edit_message_text(
+                    "⚠️ هذا الطلب لم يعد معلقًا، ربما عولج سابقًا."
+                )
+                return
+
+        else:
+            if approved:
+                await safe_send(
+                    context.bot,
+                    user_id,
+                    text=TEXT["payment_approved"],
+                    parse_mode=ParseMode.HTML,
+                )
+                await query.answer("تمت الموافقة وتفعيل الاشتراك.")
+                result_text = (
+                    f"✅ تمت الموافقة على طلب الدفع #{payment_id} "
+                    f"وتفعيل الاشتراك للمستخدم {user_id}."
+                )
+            else:
+                await safe_send(
+                    context.bot,
+                    user_id,
+                    text=TEXT["payment_rejected"],
+                )
+                await query.answer("تم رفض الطلب.")
+                result_text = (
+                    f"❌ تم رفض طلب الدفع #{payment_id} "
+                    f"للمستخدم {user_id}."
+                )
+
+            if is_direct_notice:
+                await query.edit_message_text(result_text)
+                return
+
+        status = str(context.user_data.get("payment_status", "pending"))
+        search = str(context.user_data.get("payment_search", ""))
+        text, keyboard, _ = payments_view(page, status, search)
+        await query.edit_message_text(
+            text,
+            reply_markup=keyboard,
+            parse_mode=ParseMode.HTML,
+        )
+    elif data == "adm_ban_menu":
+        context.user_data["admin_action"] = "ban"
+        await query.edit_message_text(
+            "🚫 *حظر مستخدم*\n\nأرسل ID أو @username مسجلًا في قاعدة بيانات البوت، أو أعد توجيه رسالة تظهر هوية مرسلها.",
+            parse_mode=ParseMode.MARKDOWN,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙إلغاء وعودة❌", callback_data="adm_main")]]))
